@@ -85,10 +85,19 @@ MAX_BACKOFF_SECONDS = 20
 
 
 class GraphAPIError(Exception):
-    def __init__(self, message, code=None, post_id=None):
+    def __init__(self, message, code=None, error_subcode=None, post_id=None):
         super().__init__(message)
         self.code = code
+        self.error_subcode = error_subcode
         self.post_id = post_id
+
+    @property
+    def is_object_missing(self) -> bool:
+        """True for Meta's "Object with ID '...' does not exist" shape
+        (code 100, subcode 33) -- a structural fact about the ID, not a
+        per-metric data gap, so retrying other metrics for the same ID
+        can never succeed either."""
+        return self.code == 100 and self.error_subcode == 33
 
 
 class TokenExpiredError(GraphAPIError):
@@ -346,12 +355,49 @@ class FacebookGraphClient:
                 else:
                     failed_post_ids.append((video_id, post_id))
 
-        for video_id, post_id in failed_post_ids:
-            results[video_id] = self._fallback_post_insights_per_metric(post_id)
+        # Falling back to per-metric calls for every failed post is normally
+        # fine (an occasional post genuinely lacking one metric), but
+        # confirmed live (Nov 2026): Meta started rejecting the entire
+        # {page_id}_{post_id} composite object -- "Object with ID '...'
+        # does not exist" (code 100, subcode 33) -- for EVERY post,
+        # regardless of token type. When that's what's happening, every
+        # one of those per-metric calls is guaranteed to fail identically,
+        # so grinding through all of them just burns the app's rate limit
+        # for nothing -- which was itself what aborted the whole day's
+        # sync. After a handful of consecutive posts fail that exact
+        # structural way (not a per-post data gap), stop attempting the
+        # fallback for the rest of this run.
+        pathway_broken = False
+        consecutive_structural_failures = 0
+        for i, (video_id, post_id) in enumerate(failed_post_ids):
+            if pathway_broken:
+                results[video_id] = {}
+                continue
+            salvaged, structural_failure = self._fallback_post_insights_per_metric(post_id)
+            results[video_id] = salvaged
+            if structural_failure:
+                consecutive_structural_failures += 1
+                if consecutive_structural_failures >= 3:
+                    log.error(
+                        "Page Post Insights looks broken for this run (3 consecutive posts "
+                        "failed with Meta's \"object does not exist\" error, not a per-post "
+                        "data gap) -- skipping insights for the remaining %d post(s) rather "
+                        "than burning the rate limit on calls that can't succeed.",
+                        len(failed_post_ids) - i - 1,
+                    )
+                    pathway_broken = True
+            else:
+                consecutive_structural_failures = 0
 
         return results
 
-    def _fallback_post_insights_per_metric(self, post_id: str) -> dict:
+    def _fallback_post_insights_per_metric(self, post_id: str) -> tuple:
+        """Returns (salvaged, structural_failure). structural_failure is
+        True when even the first metric fails with GraphAPIError.is_object_
+        missing -- at that point every other metric is guaranteed to fail
+        the exact same way (it's the object ID that's rejected, not the
+        metric), so there's no reason to spend 3 more calls finding that
+        out per post."""
         composite_id = f"{self.page_id}_{post_id}"
         salvaged = {}
         for metric in POST_INSIGHTS_METRICS:
@@ -365,7 +411,11 @@ class FacebookGraphClient:
                     "Post insight '%s' unavailable for post %s: %s", metric, composite_id, e
                 )
                 salvaged[metric] = None
-        return salvaged
+                if e.is_object_missing:
+                    for remaining in POST_INSIGHTS_METRICS:
+                        salvaged.setdefault(remaining, None)
+                    return salvaged, True
+        return salvaged, False
 
 
 # ---------------------------------------------------------------------- #
@@ -445,6 +495,7 @@ def _raise_or_backoff(error, status_code, attempt, post_id, max_retries=MAX_RETR
         raise GraphAPIError(f"HTTP {status_code} with no error body", post_id=post_id)
 
     code = error.get("code") if error else None
+    error_subcode = error.get("error_subcode") if error else None
     message = error.get("message") if error else f"HTTP {status_code}"
 
     if code == 190:
@@ -466,7 +517,7 @@ def _raise_or_backoff(error, status_code, attempt, post_id, max_retries=MAX_RETR
 
     retryable = status_code == 429 or (status_code and status_code >= 500)
     if not retryable or attempt >= max_retries:
-        raise GraphAPIError(message, code=code, post_id=post_id)
+        raise GraphAPIError(message, code=code, error_subcode=error_subcode, post_id=post_id)
 
     backoff = min(MAX_BACKOFF_SECONDS, INITIAL_BACKOFF_SECONDS * (2 ** (attempt - 1)))
     log.warning(
