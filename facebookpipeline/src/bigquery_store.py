@@ -62,6 +62,22 @@ HISTORY_SCHEMA = [
 
 _MASTER_UPDATE_COLUMNS = [f.name for f in MASTER_SCHEMA if f.name != "Video_ID"]
 
+# These four only ever come from Page Post Insights (see transform.py's
+# build_master_row() and graph_client.py's module docstring) -- confirmed
+# live (Nov 2026) that pathway can go fully unavailable for a whole run
+# (Meta rejecting the composite post object entirely, not a per-post
+# gap). "Unavailable today" must not mean "erase what we already knew"
+# -- a plain `T.col = S.col` would silently null out real, previously-
+# fetched numbers every single re-sync for as long as the outage lasts.
+# COALESCE keeps the last known-good value until a real one replaces it.
+_PRESERVE_ON_NULL_COLUMNS = {"Views", "Views_Organic", "Average_Watch_Time", "Watch_Time"}
+
+
+def _master_update_expr(col: str) -> str:
+    if col in _PRESERVE_ON_NULL_COLUMNS:
+        return f"T.{col} = COALESCE(S.{col}, T.{col})"
+    return f"T.{col} = S.{col}"
+
 
 def get_client() -> bigquery.Client:
     return bigquery.Client(project=config.BQ_PROJECT_ID)
@@ -143,7 +159,7 @@ def upsert_master_rows(client: bigquery.Client, rows: list) -> None:
     )
     client.load_table_from_json(rows, staging_id, job_config=job_config).result()
 
-    update_clause = ", ".join(f"T.{c} = S.{c}" for c in _MASTER_UPDATE_COLUMNS)
+    update_clause = ", ".join(_master_update_expr(c) for c in _MASTER_UPDATE_COLUMNS)
     insert_columns = [f.name for f in MASTER_SCHEMA]
     insert_values = ", ".join(f"S.{c}" for c in insert_columns)
 
