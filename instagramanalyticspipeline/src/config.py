@@ -52,6 +52,17 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 HOOK_WINDOW_SECONDS = float(os.environ.get("HOOK_WINDOW_SECONDS", "4"))
 HOOK_SPEECH_LANGUAGE = os.environ.get("HOOK_SPEECH_LANGUAGE", "en-US")
 
+# Powers live_comments_sheet.py -- only required when actually running
+# that script, not the normal sync. GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON
+# is a Google service account key's entire JSON content, as one value
+# (see docs/LIVE_COMMENTS_SHEET.md for how to create it).
+GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON = os.environ.get("GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON")
+LIVE_COMMENTS_SHEET_ID = os.environ.get("LIVE_COMMENTS_SHEET_ID")
+LIVE_COMMENTS_SHEET_TAB = os.environ.get("LIVE_COMMENTS_SHEET_TAB", "Comments")
+LIVE_COMMENTS_PERMALINK = os.environ.get("LIVE_COMMENTS_PERMALINK")
+LIVE_COMMENTS_POST_ID = os.environ.get("LIVE_COMMENTS_POST_ID")
+LIVE_COMMENTS_UNTIL = os.environ.get("LIVE_COMMENTS_UNTIL")
+
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
 
 logging.basicConfig(
