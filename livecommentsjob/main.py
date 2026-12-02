@@ -6,17 +6,13 @@ built, deployed, and scheduled hourly.
 
 Reuses the SAME Instagram credentials already in Secret Manager for the
 daily sync (sync-env-instagram) -- this needs nothing from Meta that the
-daily job doesn't already have. The Sheets-specific settings (service
-account key, target Sheet ID/tab, which post, when to stop) live in
-their own secret (sync-env-live-comments) instead, so this feature's
-temporary, contest-specific config never touches the permanent
-daily-sync secret.
-
-Both secrets' .env-style content gets concatenated into one file before
-running -- they share no keys, so plain concatenation is enough, no real
-merge needed. See syncjob/main.py for the twin of this pattern (that one
-needs a per-secret dict because it also watches for TikTok's rotating
-token; this job's secrets never change on their own, so it's simpler).
+daily job doesn't already have. The Sheets-specific settings (target
+Sheet ID/tab, which post, when to stop) aren't secrets at all -- they're
+set directly as env vars on the Cloud Run Job itself (see the setup
+doc's Step 4), and live_comments_sheet.py reads them from there.
+Auth to the Sheets API itself is via this job's attached service
+account (Application Default Credentials, no key file -- see that
+module's docstring for why).
 """
 import os
 import subprocess
@@ -32,7 +28,6 @@ IG_DIR = REPO_ROOT / "instagramanalyticspipeline"
 ENV_PATH = IG_DIR / ".env"
 
 INSTAGRAM_SECRET = "sync-env-instagram"
-LIVE_COMMENTS_SECRET = "sync-env-live-comments"
 
 _sm_client = secretmanager.SecretManagerServiceClient()
 
@@ -49,16 +44,10 @@ def fetch_secret(secret_name: str) -> bytes | None:
 
 def main() -> None:
     instagram_env = fetch_secret(INSTAGRAM_SECRET)
-    live_comments_env = fetch_secret(LIVE_COMMENTS_SECRET)
-    missing = [
-        name
-        for name, value in [(INSTAGRAM_SECRET, instagram_env), (LIVE_COMMENTS_SECRET, live_comments_env)]
-        if value is None
-    ]
-    if missing:
-        raise SystemExit(f"Missing required secret(s): {', '.join(missing)} -- see the setup doc.")
+    if instagram_env is None:
+        raise SystemExit(f"Missing required secret: {INSTAGRAM_SECRET} -- see the setup doc.")
 
-    ENV_PATH.write_bytes(instagram_env.rstrip(b"\n") + b"\n" + live_comments_env)
+    ENV_PATH.write_bytes(instagram_env)
 
     proc = subprocess.run([sys.executable, "-m", "src.live_comments_sheet"], cwd=str(IG_DIR))
     raise SystemExit(proc.returncode)

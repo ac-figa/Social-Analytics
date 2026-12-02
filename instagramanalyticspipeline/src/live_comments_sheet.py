@@ -16,19 +16,23 @@ and exits 0 -- so a Cloud Scheduler job left running after the
 monitoring window closes doesn't keep burning API calls forever.
 Delete the Scheduler job once you're done watching to stop it for good.
 
-Writing to Sheets uses a Google service account's own short-lived OAuth
-token (via google-auth) and plain REST calls to the Sheets API -- no
-heavy Google API client library, consistent with how every other API in
-this codebase is called (see graph_client.py in this and the other
-pipelines). See docs/LIVE_COMMENTS_SHEET.md for how to create that
-service account and deploy this as an hourly Cloud Run Job.
+Writing to Sheets uses Application Default Credentials -- whatever
+identity is already available in the environment (your own `gcloud`
+login locally, or the Cloud Run Job's attached service account in
+production) -- rather than a downloadable service-account JSON key.
+No key to store or rotate, and it works cleanly with an org policy that
+blocks service-account key creation (confirmed live, Dec 2026: Google
+Cloud's `iam.disableServiceAccountKeyCreation` constraint rejects key
+creation outright for this project). Whichever identity ends up calling
+the API just needs to be shared on the target Sheet as an Editor --
+see docs/LIVE_COMMENTS_SHEET.md. Plain REST calls to the Sheets API
+otherwise, consistent with how every other API in this codebase is
+called (see graph_client.py in this and the other pipelines).
 
 Requires (see .env.example):
-  GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON  the service account key file's
-                                       entire JSON content, as one value
-  LIVE_COMMENTS_SHEET_ID              the target Sheet's ID (from its URL)
-  LIVE_COMMENTS_SHEET_TAB             tab name to write into (default "Comments")
-  LIVE_COMMENTS_UNTIL                 ISO timestamp -- stop updating after this
+  LIVE_COMMENTS_SHEET_ID    the target Sheet's ID (from its URL)
+  LIVE_COMMENTS_SHEET_TAB   tab name to write into (default "Comments")
+  LIVE_COMMENTS_UNTIL       ISO timestamp -- stop updating after this
 
 --permalink/--post-id and --sheet-id fall back to LIVE_COMMENTS_PERMALINK/
 LIVE_COMMENTS_POST_ID/LIVE_COMMENTS_SHEET_ID so a Cloud Run Job can be
@@ -42,16 +46,15 @@ Run continuously, hourly, for N hours (local/manual use instead of Cloud Run):
   python -m src.live_comments_sheet --permalink ... --sheet-id ... --loop-hours 48
 """
 import argparse
-import json
 import logging
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
+import google.auth
 import google.auth.transport.requests
 import requests
-from google.oauth2 import service_account
 
 from . import bigquery_store, config
 from .comment_contest import _resolve_post_id
@@ -64,9 +67,10 @@ _SHEETS_VALUES_BASE = "https://sheets.googleapis.com/v4/spreadsheets"
 _HEADER_ROW = ["Username", "Comment ID", "Comment", "Timestamp"]
 
 
-def _sheets_access_token(service_account_json: str) -> str:
-    info = json.loads(service_account_json)
-    creds = service_account.Credentials.from_service_account_info(info, scopes=_SHEETS_SCOPES)
+def _sheets_access_token() -> str:
+    """Application Default Credentials -- see this module's docstring
+    for why this is used instead of a service-account key file."""
+    creds, _ = google.auth.default(scopes=_SHEETS_SCOPES)
     creds.refresh(google.auth.transport.requests.Request())
     return creds.token
 
@@ -101,7 +105,7 @@ def _parse_until(raw: str):
     return dt
 
 
-def _update_once(resolved_post_id: str, sheet_id: str, sheet_tab: str, service_account_json: str) -> int:
+def _update_once(resolved_post_id: str, sheet_id: str, sheet_tab: str) -> int:
     graph_client = InstagramGraphClient()
     comments = list(graph_client.get_all_comments(resolved_post_id))
     log.info("Fetched %d comment(s) for Post_ID=%s.", len(comments), resolved_post_id)
@@ -110,7 +114,7 @@ def _update_once(resolved_post_id: str, sheet_id: str, sheet_tab: str, service_a
     for c in comments:
         rows.append([c.get("username", ""), c["id"], c.get("text", ""), c.get("timestamp", "")])
 
-    token = _sheets_access_token(service_account_json)
+    token = _sheets_access_token()
     _replace_sheet_contents(token, sheet_id, sheet_tab, rows)
     log.info("Updated sheet with %d comment(s).", len(comments))
     return len(comments)
@@ -123,11 +127,6 @@ def run(
     sheet_tab: str = None,
     loop_hours: float = None,
 ) -> int:
-    service_account_json = config.GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON
-    if not service_account_json:
-        log.error("Fatal: GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON is not set (see .env.example).")
-        return 1
-
     resolved_sheet_id = sheet_id or config.LIVE_COMMENTS_SHEET_ID
     if not resolved_sheet_id:
         log.error("Fatal: no --sheet-id given and LIVE_COMMENTS_SHEET_ID isn't set.")
@@ -156,7 +155,7 @@ def run(
         return 1
 
     if not loop_hours:
-        _update_once(resolved_post_id, resolved_sheet_id, resolved_sheet_tab, service_account_json)
+        _update_once(resolved_post_id, resolved_sheet_id, resolved_sheet_tab)
         return 0
 
     end = datetime.now(timezone.utc) + timedelta(hours=loop_hours)
@@ -164,7 +163,7 @@ def run(
         if until and datetime.now(timezone.utc) >= until:
             log.info("Past the monitoring window (LIVE_COMMENTS_UNTIL=%s) -- stopping loop.", until)
             break
-        _update_once(resolved_post_id, resolved_sheet_id, resolved_sheet_tab, service_account_json)
+        _update_once(resolved_post_id, resolved_sheet_id, resolved_sheet_tab)
         if datetime.now(timezone.utc) >= end:
             break
         time.sleep(3600)
